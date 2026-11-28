@@ -1,0 +1,25 @@
+name: Classic CYN Minecraft Link
+on:
+  push:
+    branches: [classic-minecraft-link]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build native Classic CYN
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .\BUILD_CYN.ps1
+      - name: Upload portable Classic CYN
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cyn-Classic-Minecraft-Link-x64
+          path: dist/Cyn-Windows-x64.zip
+          if-no-files-found: error
