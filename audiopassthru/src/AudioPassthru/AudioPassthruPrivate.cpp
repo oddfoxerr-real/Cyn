@@ -28,96 +28,57 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <cstring>
 #include <thread>
 
+#include "CynNatureDsp.h"
 namespace {
-// Local, per-user heartbeat. No listening port, administrator privileges or
-// changes to FxSound presets, device routing or the user's power setting.
 class CynMinecraftEnvironment final {
     std::atomic<bool> stop_{false};
-    std::atomic<bool> submerged_{false};
+    std::atomic<std::uint64_t> state_{0};
     std::thread reader_;
-    float mix_ = 0.0f;
-    float stage1_[32] = {};
-    float stage2_[32] = {};
-    unsigned channels_ = 0, rate_ = 0;
-
-    static bool water() {
+    CynNatureDsp dsp_;
+    static std::uint64_t readEnvironment() {
         wchar_t base[32768];
-        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, 32768);
-        if (!n || n >= 32768) return false;
-        std::wstring dir(base, n);
-        dir += L"\\CYN\\MinecraftLink\\";
-        if (GetFileAttributesW((dir + L"disabled").c_str()) != INVALID_FILE_ATTRIBUTES)
-            return false;
-        HANDLE file = CreateFileW((dir + L"environment.txt").c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        char data[128] = {};
-        DWORD got = 0;
-        BOOL ok = ReadFile(file, data, sizeof(data)-1, &got, nullptr);
-        CloseHandle(file);
-        if (!ok || !got || got >= sizeof(data)-1) return false;
-        long long timestamp = 0;
-        char mode[16] = {};
-        if (sscanf_s(data, "CYNMC1 %lld %15s", &timestamp, mode,
-                     static_cast<unsigned>(sizeof(mode))) != 2) return false;
-        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",base,32768);
+        if(!n||n>=32768)return 0;
+        std::wstring dir(base,n);
+        dir+=L"\\CYN\\MinecraftLink\\";
+        if(GetFileAttributesW((dir+L"disabled").c_str())!=INVALID_FILE_ATTRIBUTES)return 0;
+        HANDLE file=CreateFileW((dir+L"environment.txt").c_str(),GENERIC_READ,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file==INVALID_HANDLE_VALUE)return 0;
+        char data[256]={};DWORD got=0;
+        BOOL ok=ReadFile(file,data,sizeof(data)-1,&got,nullptr);CloseHandle(file);
+        if(!ok||!got||got>=sizeof(data)-1)return 0;
+        long long timestamp=0;char mode[16]={};unsigned v[8]={};
+        int count=sscanf_s(data,"CYNMC1 %lld %15s %u %u %u %u %u %u %u %u",
+            &timestamp,mode,static_cast<unsigned>(sizeof(mode)),&v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7]);
+        auto now=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        return timestamp > 0 && timestamp <= now + 500 &&
-            timestamp >= now - 1500 && std::strcmp(mode, "water") == 0;
+        if(count<2||timestamp<=0||timestamp>now+500||timestamp<now-1500)return 0;
+        bool water=std::strcmp(mode,"water")==0;
+        if(!water&&std::strcmp(mode,"dry")!=0)return 0;
+        if(count!=10){for(auto& x:v)x=0;v[0]=water?64:0;}
+        for(auto& x:v)if(x>255)return 0;
+        v[0]=water?(v[0]<16?16:v[0]):0;
+        std::uint64_t out=0;for(unsigned i=0;i<8;++i)out|=std::uint64_t(v[i])<<(8*i);
+        return out;
     }
-
 public:
     CynMinecraftEnvironment() {
-        try {
-            reader_ = std::thread([this] {
-                while (!stop_.load(std::memory_order_relaxed)) {
-                    bool active = false;
-                    try { active = water(); } catch (...) {}
-                    submerged_.store(active, std::memory_order_relaxed);
-                    for (int i=0; i<5 && !stop_.load(std::memory_order_relaxed); ++i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-            });
-        } catch (...) { /* dry passthrough if the reader cannot start */ }
-    }
-    ~CynMinecraftEnvironment() {
-        stop_.store(true, std::memory_order_relaxed);
-        if (reader_.joinable()) reader_.join();
-    }
-    void process(float* audio, int frames, unsigned channels, unsigned rate) {
-        if (!audio || frames <= 0 || !channels || channels > 32 || rate < 8000 || rate > 384000)
-            return;
-        if (channels != channels_ || rate != rate_) {
-            channels_ = channels; rate_ = rate;
-            mix_ = 0.0f;
-            for (unsigned c=0; c<32; ++c) stage1_[c] = stage2_[c] = 0.0f;
-        }
-        const float target = submerged_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
-        const float smoothing = 1.0f - std::exp(-1.0f / (0.18f * rate));
-        const float pole = 1.0f - std::exp(-6.2831853f * 850.0f / rate);
-        if (target == 0.0f && mix_ < 0.0001f) {
-            mix_ = 0.0f;
-            for (unsigned c=0; c<channels; ++c)
-                stage1_[c] = stage2_[c] = audio[(frames-1)*channels+c];
-            return;
-        }
-        for (int f=0; f<frames; ++f) {
-            mix_ += (target - mix_) * smoothing;
-            for (unsigned c=0; c<channels; ++c) {
-                float& sample = audio[f*channels+c];
-                if (!std::isfinite(sample)) {
-                    sample = stage1_[c] = stage2_[c] = 0.0f;
-                }
-                const float dry = sample;
-                stage1_[c] += pole * (dry - stage1_[c]);
-                stage2_[c] += pole * (stage1_[c] - stage2_[c]);
-                // Two low-pass poles plus a little direct signal retain
-                // bass and intelligibility while attenuating treble.
-                const float wet = 0.92f * stage2_[c] + 0.08f * dry;
-                sample = dry + mix_ * (wet - dry);
+        try{reader_=std::thread([this]{
+            while(!stop_.load(std::memory_order_relaxed)){
+                std::uint64_t active=0;try{active=readEnvironment();}catch(...){}
+                state_.store(active,std::memory_order_relaxed);
+                for(int i=0;i<5&&!stop_.load(std::memory_order_relaxed);++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-        }
+        });}catch(...){}
+    }
+    ~CynMinecraftEnvironment(){
+        stop_.store(true,std::memory_order_relaxed);
+        if(reader_.joinable())reader_.join();
+    }
+    void process(float* audio,int frames,unsigned ch,unsigned hz){
+        dsp_.process(audio,frames,ch,hz,state_.load(std::memory_order_relaxed));
     }
 };
 } // namespace
