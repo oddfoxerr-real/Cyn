@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <vector>
 
 class CynNatureDsp {
@@ -20,7 +21,7 @@ public:
         if(!audio||frames<=0||!ch||ch>N||hz<8000||hz>384000)return;
         if(channels!=ch||rate!=hz){
             channels=ch;rate=hz;length=hz/4+1;cursor=0;
-            try{history.assign(static_cast<size_t>(length)*channels,0.f);}
+            try{history.assign(static_cast<std::size_t>(length)*channels,0.f);}
             catch(...){channels=rate=length=0;return;}
             env.fill(0);low.fill(0);bass.fill(0);damp.fill(0);reflections.fill(0);
         }
@@ -47,11 +48,11 @@ public:
             float feedback=clamp(.18f+.29f*room+.17f*cave+.12f*end+.14f*water,0.f,.72f);
             for(unsigned c=0;c<ch;++c){
                 unsigned peer=ch==2?1-c:c;
-                float near=.57f*tap(c,d1)+.43f*tap(peer,d2);
-                float far=.55f*tap(c,d3)+.45f*tap(peer,d4);
-                reflections[c]=(1.f-space)*near+space*far;
+                float earlyReflection=.57f*tap(c,d1)+.43f*tap(peer,d2);
+                float lateReflection=.55f*tap(c,d3)+.45f*tap(peer,d4);
+                reflections[c]=(1.f-space)*earlyReflection+space*lateReflection;
                 // Water adds short pressure-like reflections even in open ocean.
-                reflections[c]=(1.f-.42f*water)*reflections[c]+.42f*water*(.6f*near+.4f*far);
+                reflections[c]=(1.f-.42f*water)*reflections[c]+.42f*water*(.6f*earlyReflection+.4f*lateReflection);
             }
             for(unsigned c=0;c<ch;++c){
                 float& sample=audio[f*ch+c];
