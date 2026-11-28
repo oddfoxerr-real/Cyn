@@ -13,6 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
+      - name: Test environment DSP
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /std:c++17 tests\cyn_nature_dsp_test.cpp /Fe:nature-test.exe
+          if errorlevel 1 exit /b 1
+          nature-test.exe
+          if errorlevel 1 exit /b 1
       - name: Build native Classic CYN
         shell: pwsh
         env:
@@ -45,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = 'classic-minecraft-v2.0.79-mc1'
+          $tag = 'classic-minecraft-v2.0.79-mc2'
           $zip = 'dist/Cyn-Classic-Minecraft-Link-x64.zip'
           Copy-Item 'dist/Cyn-Windows-x64.zip' $zip
           $exe = 'dist/Cyn-Classic-Minecraft-Setup-x64.exe'
@@ -54,6 +61,6 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag $zip $exe $checksum --repo $env:GITHUB_REPOSITORY --clobber
           } else {
-            gh release create $tag $zip $exe $checksum --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title 'CYN Classic 2.0.79 - Minecraft Link' --notes 'Pre-Riff native CYN with automatic LyricsPlus underwater effects. Experimental Windows x64 installer and portable build. Installer replaces the existing CYN installation; shared audio driver. Separate from the main CYN release line.' --prerelease --latest=false
+            gh release create $tag $zip $exe $checksum --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title 'CYN Classic 2.0.79 - Nature Acoustics' --notes 'Pre-Riff native CYN with depth-aware underwater filtering, stereo reflections, enclosure and surface-dependent reverberation, vegetation, rain, exposure and dimension acoustics. Requires LyricsPlus Nature Acoustics for full environmental data. Experimental Windows x64 installer and portable build. Installer replaces the existing CYN installation; shared audio driver. Separate from the main CYN release line.' --prerelease --latest=false
           }
           if ($LASTEXITCODE -ne 0) { throw 'Classic release publication failed.' }
