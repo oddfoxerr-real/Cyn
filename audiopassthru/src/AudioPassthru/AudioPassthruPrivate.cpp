@@ -19,6 +19,109 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //#include "stdafx.h"
 #include "u_AudioPassthru.h"
 #include "sndDevices.h"
+#include <string>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+namespace {
+// Local, per-user heartbeat. No listening port, administrator privileges or
+// changes to FxSound presets, device routing or the user's power setting.
+class CynMinecraftEnvironment final {
+    std::atomic<bool> stop_{false};
+    std::atomic<bool> submerged_{false};
+    std::thread reader_;
+    float mix_ = 0.0f;
+    float stage1_[32] = {};
+    float stage2_[32] = {};
+    unsigned channels_ = 0, rate_ = 0;
+
+    static bool water() {
+        wchar_t base[32768];
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, 32768);
+        if (!n || n >= 32768) return false;
+        std::wstring dir(base, n);
+        dir += L"\\CYN\\MinecraftLink\\";
+        if (GetFileAttributesW((dir + L"disabled").c_str()) != INVALID_FILE_ATTRIBUTES)
+            return false;
+        HANDLE file = CreateFileW((dir + L"environment.txt").c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        char data[128] = {};
+        DWORD got = 0;
+        BOOL ok = ReadFile(file, data, sizeof(data)-1, &got, nullptr);
+        CloseHandle(file);
+        if (!ok || !got || got >= sizeof(data)-1) return false;
+        long long timestamp = 0;
+        char mode[16] = {};
+        if (sscanf_s(data, "CYNMC1 %lld %15s", &timestamp, mode,
+                     static_cast<unsigned>(sizeof(mode))) != 2) return false;
+        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return timestamp > 0 && timestamp <= now + 500 &&
+            timestamp >= now - 1500 && std::strcmp(mode, "water") == 0;
+    }
+
+public:
+    CynMinecraftEnvironment() {
+        try {
+            reader_ = std::thread([this] {
+                while (!stop_.load(std::memory_order_relaxed)) {
+                    bool active = false;
+                    try { active = water(); } catch (...) {}
+                    submerged_.store(active, std::memory_order_relaxed);
+                    for (int i=0; i<5 && !stop_.load(std::memory_order_relaxed); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            });
+        } catch (...) { /* dry passthrough if the reader cannot start */ }
+    }
+    ~CynMinecraftEnvironment() {
+        stop_.store(true, std::memory_order_relaxed);
+        if (reader_.joinable()) reader_.join();
+    }
+    void process(float* audio, int frames, unsigned channels, unsigned rate) {
+        if (!audio || frames <= 0 || !channels || channels > 32 || rate < 8000 || rate > 384000)
+            return;
+        if (channels != channels_ || rate != rate_) {
+            channels_ = channels; rate_ = rate;
+            mix_ = 0.0f;
+            for (unsigned c=0; c<32; ++c) stage1_[c] = stage2_[c] = 0.0f;
+        }
+        const float target = submerged_.load(std::memory_order_relaxed) ? 1.0f : 0.0f;
+        const float smoothing = 1.0f - std::exp(-1.0f / (0.18f * rate));
+        const float pole = 1.0f - std::exp(-6.2831853f * 850.0f / rate);
+        if (target == 0.0f && mix_ < 0.0001f) {
+            mix_ = 0.0f;
+            for (unsigned c=0; c<channels; ++c)
+                stage1_[c] = stage2_[c] = audio[(frames-1)*channels+c];
+            return;
+        }
+        for (int f=0; f<frames; ++f) {
+            mix_ += (target - mix_) * smoothing;
+            for (unsigned c=0; c<channels; ++c) {
+                float& sample = audio[f*channels+c];
+                if (!std::isfinite(sample)) {
+                    sample = stage1_[c] = stage2_[c] = 0.0f;
+                }
+                const float dry = sample;
+                stage1_[c] += pole * (dry - stage1_[c]);
+                stage2_[c] += pole * (stage1_[c] - stage2_[c]);
+                // Two low-pass poles plus a little direct signal retain
+                // bass and intelligibility while attenuating treble.
+                const float wet = 0.92f * stage2_[c] + 0.08f * dry;
+                sample = dry + mix_ * (wet - dry);
+            }
+        }
+    }
+};
+} // namespace
+
 
 #define DFXG_SND_SERVER_KILL_THREAD_TIMEOUT_MSECS		  3000
 #define DFXG_SND_SERVER_KILL_THREAD_WAIT_PER_LOOP_MSECS   50
@@ -479,6 +582,7 @@ int AudioPassthruPrivate::processTimer()
 */
 DWORD AudioPassthruPrivate::threadWorker(void)
 {
+	CynMinecraftEnvironment minecraftEnvironment;
 	float *fp_buffer;
 	int numSampleSets;
 	WAVEFORMATEX *pwfx;
@@ -549,6 +653,8 @@ DWORD AudioPassthruPrivate::threadWorker(void)
 			//	if (dfxpUniversalModifySamples(cast_handle->dfxp_hdl, (short int *)fp_buffer, (short int *)fp_buffer, numSampleSets, i_check_for_duplicate_buffers) != OKAY)
 				//	return(NOT_OKAY);
 				p_dfx_dsp_->processAudio((short int *)fp_buffer, (short int *)fp_buffer, numSampleSets, i_check_for_duplicate_buffers);
+				if (pwfx->wBitsPerSample == 32)
+					minecraftEnvironment.process(fp_buffer, numSampleSets, pwfx->nChannels, pwfx->nSamplesPerSec);
 			}
 
 			/* Check if thread has been signaled to end */
