@@ -35,6 +35,65 @@ class CynMinecraftEnvironment final {
     std::atomic<std::uint64_t> state_{0};
     std::thread reader_;
     CynNatureDsp dsp_;
+    // Non-blocking transient analysis. Only the existing reader thread writes telemetry.
+    std::atomic<unsigned long long> pulseCount_{0};
+    std::atomic<long long> lastAudioMs_{0};
+    unsigned sampleRate_=0,windowSamples_=0,waitWindows_=0;
+    double low_=0,mid_=0,energy_[3]={},average_[3]={};
+    const unsigned long long pulseSession_=static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    static long long wallMillis(){
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    void analyze(const float* a,int frames,unsigned channels,unsigned hz){
+        if(!a||frames<=0||!channels||channels>32||hz<8000||hz>384000)return;
+        if(sampleRate_!=hz){sampleRate_=hz;windowSamples_=waitWindows_=0;low_=mid_=0;
+            for(int i=0;i<3;++i)energy_[i]=average_[i]=0;}
+        const double lo=1-std::exp(-6.283185307*180/hz),mi=1-std::exp(-6.283185307*1800/hz);
+        unsigned count=hz/50;
+        for(int i=0;i<frames;++i){
+            double x=0;
+            for(unsigned c=0;c<channels;++c){
+                float v=a[static_cast<size_t>(i)*channels+c];
+                if(std::isfinite(v))x+=std::abs(v)/channels;
+            }
+            low_+=lo*(x-low_);mid_+=mi*(x-mid_);
+            double bands[3]={low_,mid_-low_,x-mid_};
+            for(int j=0;j<3;++j)energy_[j]+=bands[j]*bands[j];
+            if(++windowSamples_>=count){
+                bool pulse=false;
+                for(int j=0;j<3;++j){
+                    double e=std::sqrt(energy_[j]/windowSamples_);
+                    if(e>.006 && e>average_[j]*1.65+.0025) pulse=true;
+                    average_[j]=.91*average_[j]+.09*e;energy_[j]=0;
+                }
+                if(waitWindows_)--waitWindows_;
+                if(pulse&&!waitWindows_){pulseCount_.fetch_add(1,std::memory_order_relaxed);waitWindows_=5;}
+                windowSamples_=0;
+            }
+        }
+        lastAudioMs_.store(wallMillis(),std::memory_order_relaxed);
+    }
+    void writePulse(){
+        wchar_t base[32768];
+        DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",base,32768);
+        if(!n||n>=32768)return;
+        std::wstring dir(base,n);dir+=L"\\CYN\\MinecraftLink\\";
+        if(GetFileAttributesW(dir.c_str())==INVALID_FILE_ATTRIBUTES)return;
+        if(GetFileAttributesW((dir+L"disabled").c_str())!=INVALID_FILE_ATTRIBUTES)return;
+        // Keep heartbeat alive while audio is silent as well as while it is playing.
+        // A sequence number, not a volume snapshot, avoids emitting duplicates.
+        char data[128]={};int len=snprintf(data,sizeof(data),"CYNBEAT1 %lld %llu %llu\n",
+            wallMillis(),pulseCount_.load(std::memory_order_relaxed),pulseSession_);
+        if(len<=0||len>=sizeof(data))return;
+        const std::wstring temp=dir+L"audio-pulse.tmp",dst=dir+L"audio-pulse.txt";
+        HANDLE h=CreateFileW(temp.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h==INVALID_HANDLE_VALUE)return;
+        DWORD written=0;BOOL ok=WriteFile(h,data,static_cast<DWORD>(len),&written,nullptr);CloseHandle(h);
+        if(ok&&written==static_cast<DWORD>(len))MoveFileExW(temp.c_str(),dst.c_str(),MOVEFILE_REPLACE_EXISTING);
+    }
+
     static std::uint64_t readEnvironment() {
         wchar_t base[32768];
         DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",base,32768);
@@ -68,6 +127,7 @@ public:
             while(!stop_.load(std::memory_order_relaxed)){
                 std::uint64_t active=0;try{active=readEnvironment();}catch(...){}
                 state_.store(active,std::memory_order_relaxed);
+                try{writePulse();}catch(...){}
                 for(int i=0;i<5&&!stop_.load(std::memory_order_relaxed);++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
@@ -78,6 +138,7 @@ public:
         if(reader_.joinable())reader_.join();
     }
     void process(float* audio,int frames,unsigned ch,unsigned hz){
+        analyze(audio,frames,ch,hz);
         dsp_.process(audio,frames,ch,hz,state_.load(std::memory_order_relaxed));
     }
 };
